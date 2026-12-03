@@ -5,6 +5,8 @@ import crypto from "crypto";
 // the password never rides in URLs or repeats on every request. The cookie is
 // signed with BOOKING_APPROVAL_SECRET (already required for booking links), so
 // no new signing secret is introduced. Admin is OFF unless BOTH are set.
+// Sessions are also bound to the current password (see passwordEpoch), so
+// rotating ADMIN_PASSWORD signs everyone out.
 
 export const ADMIN_COOKIE = "db_admin";
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
@@ -29,9 +31,25 @@ export function verifyPassword(input: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
+/**
+ * A short, secret-keyed fingerprint of the CURRENT admin password. It is mixed
+ * into every session signature, so changing ADMIN_PASSWORD (and redeploying)
+ * instantly invalidates every outstanding session — including an intruder's.
+ * HMAC'd with the signing secret, so the value never reveals anything about
+ * the password even if it shows up in a store key or log.
+ */
+export function passwordEpoch(): string {
+  const s = signingSecret();
+  const pw = process.env.ADMIN_PASSWORD || "";
+  if (!s || !pw) return "";
+  return crypto.createHmac("sha256", s).update(`admin-pw|${pw}`).digest("base64url").slice(0, 16);
+}
+
 function sign(value: string): string {
   const s = signingSecret();
-  return s ? crypto.createHmac("sha256", s).update(value).digest("hex") : "";
+  const epoch = passwordEpoch();
+  if (!s || !epoch) return "";
+  return crypto.createHmac("sha256", s).update(`admin-session|${epoch}|${value}`).digest("hex");
 }
 
 /** Issues a signed `<expiryMs>.<hmac>` session token. */
@@ -72,4 +90,9 @@ export function readCookie(req: Request, name: string): string | undefined {
 /** Set-Cookie header value for the session (HttpOnly, Secure, scoped to /api/admin). */
 export function sessionCookieHeader(value: string, maxAgeSec = SESSION_TTL_SEC): string {
   return `${ADMIN_COOKIE}=${encodeURIComponent(value)}; HttpOnly; Secure; SameSite=Lax; Path=/api/admin; Max-Age=${Math.round(maxAgeSec)}`;
+}
+
+/** Set-Cookie header value that deletes the session cookie (sign out). */
+export function clearSessionCookieHeader(): string {
+  return `${ADMIN_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/api/admin; Max-Age=0`;
 }

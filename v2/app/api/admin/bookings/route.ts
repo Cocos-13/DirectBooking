@@ -13,8 +13,10 @@ import {
 } from "@/lib/bookingStore";
 import {
   ADMIN_COOKIE,
+  clearSessionCookieHeader,
   isAdminConfigured,
   issueSession,
+  passwordEpoch,
   readCookie,
   sessionCookieHeader,
   verifyPassword,
@@ -28,7 +30,8 @@ import {
 } from "@/lib/adminCalendar";
 import { addDaysYmd, isValidYmd, propertyToday } from "@/lib/availability";
 import { getRawBusyRanges } from "@/lib/ical";
-import { clientIp, firstExceeded, hashId } from "@/lib/rateLimit";
+import { clientIp, firstExceeded, hashId, rateCount, rateLimit } from "@/lib/rateLimit";
+import { getResendClient } from "@/lib/resend";
 import { siteConfig } from "@/content/siteConfig";
 
 // Owner-only admin for this site's calendar. Two jobs:
@@ -58,6 +61,19 @@ export const dynamic = "force-dynamic";
 
 const SELF = "/api/admin/bookings";
 
+// Brute-force defence, two layers:
+//  - per IP: 8 attempts / 5 min (slows a single machine);
+//  - GLOBAL: 20 failed attempts / hour across ALL IPs, after which sign-in is
+//    refused for everyone — even with the right password — until the window
+//    ends. This is what stops a botnet that rotates through thousands of IPs.
+// Trade-off: an attacker can keep the owner locked out of this page. That is
+// deliberate — a lockout costs some convenience (bookings keep flowing via the
+// emailed approve links), a guessed password costs the calendar and guest PII.
+// The owner is emailed when the lock trips, and rotating ADMIN_PASSWORD +
+// redeploying resets it at once (the key is scoped to the password epoch).
+const GLOBAL_FAIL_LIMIT = 20;
+const GLOBAL_FAIL_WINDOW_SEC = 60 * 60;
+
 export async function GET(req: Request) {
   if (!isAdminConfigured()) return page("Admin unavailable", `<p>${NOT_CONFIGURED}</p>`, 503);
   if (!isStoreConfigured()) return page("Store off", `<p>${STORE_OFF}</p>`, 503);
@@ -85,14 +101,42 @@ export async function POST(req: Request) {
       await audit("rate.limited", { endpoint: "admin.login" });
       return loginPage("Too many attempts. Wait a few minutes and try again.", 429);
     }
+
+    const globalKey = `admin:loginfail:${passwordEpoch()}:1h`;
+    if ((await rateCount(globalKey)) >= GLOBAL_FAIL_LIMIT) {
+      await audit("rate.limited", { endpoint: "admin.login.global" });
+      return loginPage(LOCKED_MSG, 429);
+    }
+
     if (!verifyPassword((form?.get("password") as string) ?? "")) {
+      const fails = await rateLimit(globalKey, GLOBAL_FAIL_LIMIT, GLOBAL_FAIL_WINDOW_SEC);
       await audit("admin.login_failed", {});
+      // remaining hits 0 exactly once per window: the failure that trips the lock.
+      if (fails.ok && fails.remaining === 0) {
+        await audit("admin.locked", { failures: GLOBAL_FAIL_LIMIT });
+        await notifyOwner(req, "⚠️ Admin sign-in LOCKED — repeated wrong passwords", [
+          `${GLOBAL_FAIL_LIMIT} wrong passwords were tried on the admin page within the last hour, so sign-in is now locked for up to an hour.`,
+          "If this wasn't you, someone is trying to guess the password. Consider changing ADMIN_PASSWORD in Vercel and redeploying — that also lifts the lock immediately.",
+        ]);
+      }
       return loginPage("Wrong password.", 401);
     }
     await audit("admin.login", {});
+    await notifyOwner(req, "New sign-in to the bookings admin", [
+      "Someone just signed in to the admin page with the correct password.",
+      "If this wasn't you: change ADMIN_PASSWORD in Vercel and redeploy straight away — that signs every session out — then check the calendar and bookings.",
+    ]);
     return new Response(null, {
       status: 303,
       headers: { Location: SELF, "Set-Cookie": sessionCookieHeader(issueSession()) },
+    });
+  }
+
+  if (action === "logout") {
+    await audit("admin.logout", {});
+    return new Response(null, {
+      status: 303,
+      headers: { Location: SELF, "Set-Cookie": clearSessionCookieHeader() },
     });
   }
 
@@ -106,14 +150,38 @@ export async function POST(req: Request) {
   if (action === "reopen") {
     const orderCode = ((form?.get("orderCode") as string) ?? "").trim();
     if (!orderCode) return adminPage({ notice: "No booking specified.", view });
+    // Deliberate-act check: the owner must retype the last 4 characters of the
+    // order code, so a mis-click (or a hurried intruder) can't free the dates
+    // of a guest who has already paid.
+    const typed = ((form?.get("confirmTail") as string) ?? "").trim();
+    if (typed !== orderTail(orderCode)) {
+      return adminPage({
+        notice: "Nothing changed — type the last 4 characters of the order code to confirm.",
+        confirmCode: orderCode,
+        view,
+      });
+    }
     const removed = await deleteConfirmedBooking(orderCode);
     await audit("booking.reopened", { orderCode, removed });
+    if (removed) {
+      await notifyOwner(req, `Booking ${orderCode} was reopened in the admin`, [
+        `Order ${orderCode} was deleted from the website and its dates are free again.`,
+        "If this wasn't you, someone has access to the admin: change ADMIN_PASSWORD in Vercel, redeploy, and check for a double booking.",
+      ]);
+    }
     return adminPage({
       notice: removed
         ? `✓ Reopened order ${escapeHtml(orderCode)}. Those dates are now free on the website.`
         : `Order ${escapeHtml(orderCode)} was not found (already reopened?).`,
       view,
     });
+  }
+
+  if (action === "reveal") {
+    const orderCode = ((form?.get("orderCode") as string) ?? "").trim();
+    if (!orderCode) return adminPage({ notice: "No booking specified.", view });
+    await audit("pii.revealed", { orderCode, field: "taxId" });
+    return adminPage({ revealId: orderCode, view });
   }
 
   if (action === "release") {
@@ -206,9 +274,10 @@ function cleanDates(raw: FormDataEntryValue[]): { dates: string[]; rejected: boo
 async function adminPage(opts: {
   notice?: string;
   confirmCode?: string;
+  revealId?: string;
   view?: string | null;
 }): Promise<Response> {
-  const { notice, confirmCode } = opts;
+  const { notice, confirmCode, revealId } = opts;
   const today = propertyToday();
   const lastDay = addDaysYmd(today, siteConfig.calendarHorizonDays);
   const view = resolveView(opts.view, today, lastDay);
@@ -228,11 +297,17 @@ async function adminPage(opts: {
   const calendar = renderCalendar({ self: SELF, cells, view, today, lastDay });
 
   const body = `
-    <h1>Calendar &amp; bookings</h1>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+      <h1>Calendar &amp; bookings</h1>
+      <form method="POST" action="${SELF}">
+        <input type="hidden" name="action" value="logout" />
+        <button type="submit" class="chip">Sign out</button>
+      </form>
+    </div>
     ${notice ? `<p class="notice">${notice}</p>` : ""}
     ${calendar}
     ${renderHolds(holds, view)}
-    ${await renderBookings(bookings, manual, { today, lastDay, view, confirmCode })}`;
+    ${await renderBookings(bookings, manual, { today, lastDay, view, confirmCode, revealId })}`;
   return page("Bookings admin", body);
 }
 
@@ -274,7 +349,7 @@ function renderHolds(
 async function renderBookings(
   bookings: Awaited<ReturnType<typeof getConfirmedBookings>>,
   manual: Set<string>,
-  ctx: { today: string; lastDay: string; view: string; confirmCode?: string }
+  ctx: { today: string; lastDay: string; view: string; confirmCode?: string; revealId?: string }
 ): Promise<string> {
   const sorted = [...bookings].sort((a, b) => a.checkin.localeCompare(b.checkin));
 
@@ -287,22 +362,34 @@ async function renderBookings(
     .map((b) => {
       const amt = b.amountCents != null ? `${(b.amountCents / 100).toFixed(2)}€` : "—";
       const who = b.pii?.guestName ? escapeHtml(b.pii.guestName) : "<span class=muted>—</span>";
-      const taxId = b.pii?.taxId
-        ? `${escapeHtml(b.pii.taxId)}${b.pii.isForeign ? ' <span class="muted">(passport/ID)</span>' : ""}`
-        : "<span class=muted>—</span>";
+      // ΑΦΜ / passport is masked by default (shoulder-surfing, screenshots,
+      // an unattended laptop); revealing it is a deliberate, audited POST.
+      const viewParam = `view=${encodeURIComponent(ctx.view.slice(0, 7))}`;
+      const idKind = b.pii?.isForeign ? ' <span class="muted">(passport/ID)</span>' : "";
+      const taxId = !b.pii?.taxId
+        ? "<span class=muted>—</span>"
+        : ctx.revealId === b.id
+          ? `${escapeHtml(b.pii.taxId)}${idKind} <a href="${SELF}?${viewParam}" class="cancel">Hide</a>`
+          : `<span class="nowrap">${escapeHtml(maskId(b.pii.taxId))}${idKind}</span>
+             <form method="POST" action="${SELF}" style="display:inline">
+               <input type="hidden" name="action" value="reveal" />
+               <input type="hidden" name="orderCode" value="${escapeHtml(b.id)}" />
+               <input type="hidden" name="view" value="${ctx.view.slice(0, 7)}" />
+               <button type="submit" class="chip">Show</button>
+             </form>`;
       // Two-step reopen (no inline JS, so it survives the strict CSP): the
       // "Reopen" link re-renders this row as a confirm prompt whose POST does
       // it. Both links carry the month being viewed so confirming or cancelling
       // doesn't scroll the calendar back to today.
-      const viewParam = `view=${encodeURIComponent(ctx.view.slice(0, 7))}`;
       const control =
         ctx.confirmCode === b.id
-          ? `<form method="POST" action="${SELF}" style="display:flex;gap:6px;align-items:center">
+          ? `<form method="POST" action="${SELF}" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
                <input type="hidden" name="action" value="reopen" />
                <input type="hidden" name="orderCode" value="${escapeHtml(b.id)}" />
                <input type="hidden" name="view" value="${ctx.view.slice(0, 7)}" />
-               <span class="muted">Sure?</span>
-               <button type="submit" class="danger">Yes, reopen</button>
+               <label class="muted" for="tail-${escapeHtml(b.id)}">Guest${amtNote(b.amountCents)} — not refunded. Type <strong>${escapeHtml(orderTail(b.id))}</strong> to confirm:</label>
+               <input id="tail-${escapeHtml(b.id)}" name="confirmTail" class="tail" autocomplete="off" maxlength="4" required />
+               <button type="submit" class="danger">Reopen</button>
                <a href="${SELF}?${viewParam}" class="cancel">Cancel</a>
              </form>`
           : `<a href="${SELF}?${viewParam}&amp;confirm=${encodeURIComponent(b.id)}" class="reopen">Reopen</a>`;
@@ -387,6 +474,50 @@ function loginPage(error?: string, status = 200): Response {
   return page("Sign in", body, status);
 }
 
+const LOCKED_MSG =
+  "Sign-in is temporarily locked after too many wrong passwords. Try again within the hour — or change ADMIN_PASSWORD in Vercel and redeploy to unlock now.";
+
+/** Last 4 characters of an order code — what the owner retypes to confirm a reopen. */
+function orderTail(orderCode: string): string {
+  return orderCode.slice(-4);
+}
+
+function amtNote(amountCents: number | null | undefined): string {
+  return amountCents != null ? ` paid ${(amountCents / 100).toFixed(2)}€` : "";
+}
+
+/** Masks an ΑΦΜ / document number down to its last 4 characters. */
+function maskId(id: string): string {
+  const t = id.replace(/\s+/g, "");
+  return t.length <= 4 ? "••••" : `•••• ${t.slice(-4)}`;
+}
+
+/**
+ * Best-effort security email to the owner. Never throws and never blocks the
+ * admin action: a Resend outage must not lock the owner out or undo a change.
+ */
+async function notifyOwner(req: Request, subject: string, lines: string[]): Promise<void> {
+  const to = process.env.OWNER_NOTIFICATION_EMAIL;
+  const from = process.env.RESEND_FROM_EMAIL;
+  if (!to || !from || !process.env.RESEND_API_KEY) return;
+  const when = new Date().toLocaleString("en-GB", { timeZone: "Europe/Athens" });
+  const ua = (req.headers.get("user-agent") || "unknown").slice(0, 200);
+  const html = `
+    <div style="font-family:system-ui,sans-serif;line-height:1.5;color:#1f2d2b">
+      ${lines.map((l) => `<p>${escapeHtml(l)}</p>`).join("")}
+      <p style="color:#888;font-size:13px">
+        Time: ${escapeHtml(when)} (Athens)<br/>
+        IP: ${escapeHtml(clientIp(req))}<br/>
+        Browser: ${escapeHtml(ua)}
+      </p>
+    </div>`;
+  try {
+    await getResendClient().emails.send({ from, to, subject: `[${siteConfig.name}] ${subject}`, html });
+  } catch (err) {
+    console.error("[admin] security notification failed:", err);
+  }
+}
+
 const NOT_CONFIGURED =
   "Admin is not enabled. Set ADMIN_PASSWORD (and BOOKING_APPROVAL_SECRET) in the environment.";
 const STORE_OFF = "The booking store (KV) is not configured, so there are no direct bookings to manage.";
@@ -421,6 +552,7 @@ function page(title: string, body: string, status = 200): Response {
         a.reopen{color:#b23b2e;font-weight:600;font-size:13px;text-decoration:none}
         a.reopen:hover{text-decoration:underline}
         a.cancel{color:#888;font-size:13px;text-decoration:none}
+        input.tail{width:64px;padding:5px 8px;border:1px solid #ccc;border-radius:6px;font-size:14px;font-family:ui-monospace,monospace}
         tr.active{background:#fff4e5}
         td.nowrap{white-space:nowrap}
         .muted{color:#888;font-size:13px}

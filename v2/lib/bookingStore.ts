@@ -514,7 +514,10 @@ export type AuditEvent =
   | "dates.blocked"
   | "dates.unblocked"
   | "admin.login"
-  | "admin.login_failed";
+  | "admin.login_failed"
+  | "admin.locked"
+  | "admin.logout"
+  | "pii.revealed";
 
 export async function audit(
   event: AuditEvent,

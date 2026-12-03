@@ -226,6 +226,26 @@ STAGE 4 — SITE + SECRETS
          finer timing.
          Refs: vercel.com/docs/plans/hobby · vercel.com/docs/limits/fair-use-guidelines
 
+[ ] 4.6  ADMIN PASSWORD + ACCOUNT 2FA  (added 2026-12-03)
+         a) ADMIN_PASSWORD = a random 24+ char value from a password manager,
+            used nowhere else. Set it as a Sensitive var, then REDEPLOY.
+            Changing it signs every admin session out AND lifts the
+            brute-force lock (both are keyed to the password) — this is the
+            "someone is in / someone is guessing" emergency button.
+         b) App-based 2FA or a passkey (NOT SMS) on: Gmail (owner inbox =
+            approve links), Vercel, GitHub (push = prod deploy), Viva,
+            Upstash, Resend, Airbnb, Booking.com. Save each recovery codes
+            in the password manager.
+         Built-in admin defences (commit "admin — global lockout..."):
+         per-IP 8/5min; GLOBAL 20 failed logins/hour across all IPs → sign-in
+         locked for everyone up to 1h + owner emailed; owner emailed on every
+         successful sign-in and every Reopen; ΑΦΜ/ID masked until an audited
+         "Show"; Reopen requires retyping the order code's last 4 chars;
+         Sign-out button.
+         NEEDS OWNER_NOTIFICATION_EMAIL + RESEND_FROM_EMAIL + RESEND_API_KEY
+         for the alerts (already set for booking emails). Alert emails NOT
+         yet seen end-to-end — on first prod sign-in, confirm one arrives.
+
 ------------------------------------------------------------------------
 STAGE 5 — PAYMENTS: VIVA DEMO (get the full flow working before real money)
 COMPLETE (2026-07-24). All of 5.1–5.6 pass. A demo order was paid with the Visa
@@ -599,6 +619,12 @@ STAGE 9 — POST-LAUNCH OPS / MONITORING
 
 ------------------------------------------------------------------------
 STAGE 10 — OPTIONAL / RECOMMENDED NEXT (Phase 4 — not blockers)
+
+[ ] 10.A ADMIN 2FA (TOTP) — second factor on /api/admin/bookings, on top of
+         the password (see 4.6). Planned: owner scans a QR into an
+         authenticator app once; secret stored as ADMIN_TOTP_SECRET; login
+         needs password + 6-digit code; failed codes count toward the same
+         global lock. Not built yet.
 ------------------------------------------------------------------------
 [ ] 10.1 Guest EMAIL VERIFICATION before the owner approves (reduces fake/typo
          bookings and stolen-card risk).

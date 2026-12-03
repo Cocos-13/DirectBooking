@@ -72,6 +72,24 @@ export async function rateLimit(
   return memHit(key, limit, windowSec);
 }
 
+/**
+ * Reads the current count for `key` WITHOUT consuming a unit — for limits that
+ * should only count failures (check first, then `rateLimit` on failure).
+ */
+export async function rateCount(key: string): Promise<number> {
+  const c = getClient();
+  if (c) {
+    try {
+      const n = await c.get<number | string>(`rl:${key}`);
+      return Number(n) || 0;
+    } catch (err) {
+      console.error("[rateLimit] store error, falling back to memory:", err);
+    }
+  }
+  const w = mem.get(key);
+  return w && w.resetAt > Date.now() ? w.count : 0;
+}
+
 export interface RateRule {
   key: string;
   limit: number;
