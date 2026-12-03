@@ -2,6 +2,7 @@ import {
   MAX_BLOCK_DATES,
   audit,
   blockDates,
+  claimOnce,
   deleteConfirmedBooking,
   getActiveHolds,
   getBookingPii,
@@ -13,12 +14,15 @@ import {
 } from "@/lib/bookingStore";
 import {
   ADMIN_COOKIE,
+  adminConfigProblem,
   clearSessionCookieHeader,
   isAdminConfigured,
+  isTotpEnabled,
   issueSession,
   passwordEpoch,
   readCookie,
   sessionCookieHeader,
+  totpKey,
   verifyPassword,
   verifySession,
 } from "@/lib/adminAuth";
@@ -32,6 +36,7 @@ import { addDaysYmd, isValidYmd, propertyToday } from "@/lib/availability";
 import { getRawBusyRanges } from "@/lib/ical";
 import { clientIp, firstExceeded, hashId, rateCount, rateLimit } from "@/lib/rateLimit";
 import { getResendClient } from "@/lib/resend";
+import { TOTP_REPLAY_TTL_SEC, verifyTotp } from "@/lib/totp";
 import { siteConfig } from "@/content/siteConfig";
 
 // Owner-only admin for this site's calendar. Two jobs:
@@ -75,7 +80,7 @@ const GLOBAL_FAIL_LIMIT = 20;
 const GLOBAL_FAIL_WINDOW_SEC = 60 * 60;
 
 export async function GET(req: Request) {
-  if (!isAdminConfigured()) return page("Admin unavailable", `<p>${NOT_CONFIGURED}</p>`, 503);
+  if (!isAdminConfigured()) return page("Admin unavailable", `<p>${escapeHtml(adminConfigProblem() ?? "")}</p>`, 503);
   if (!isStoreConfigured()) return page("Store off", `<p>${STORE_OFF}</p>`, 503);
 
   if (!verifySession(readCookie(req, ADMIN_COOKIE))) return loginPage();
@@ -87,7 +92,7 @@ export async function GET(req: Request) {
 }
 
 export async function POST(req: Request) {
-  if (!isAdminConfigured()) return page("Admin unavailable", `<p>${NOT_CONFIGURED}</p>`, 503);
+  if (!isAdminConfigured()) return page("Admin unavailable", `<p>${escapeHtml(adminConfigProblem() ?? "")}</p>`, 503);
   if (!isStoreConfigured()) return page("Store off", `<p>${STORE_OFF}</p>`, 503);
 
   const form = await req.formData().catch(() => null);
@@ -108,9 +113,27 @@ export async function POST(req: Request) {
       return loginPage(LOCKED_MSG, 429);
     }
 
-    if (!verifyPassword((form?.get("password") as string) ?? "")) {
+    const passwordOk = verifyPassword((form?.get("password") as string) ?? "");
+    // The code is only checked (and its time-step only "spent") once the
+    // password is right — otherwise a password typo would burn the owner's
+    // valid code and force a 30s wait for the next one.
+    const codeOk = passwordOk && (await checkSecondFactor((form?.get("code") as string) ?? ""));
+
+    if (!passwordOk || !codeOk) {
       const fails = await rateLimit(globalKey, GLOBAL_FAIL_LIMIT, GLOBAL_FAIL_WINDOW_SEC);
-      await audit("admin.login_failed", {});
+      await audit(passwordOk ? "admin.totp_failed" : "admin.login_failed", {});
+      // Right password + wrong code is the one failure that tells us something
+      // specific: the password itself is known to someone. Tell the owner —
+      // once per hour, so a flood can't turn this into an email bomb.
+      if (passwordOk && !codeOk) {
+        const first = await rateLimit(`admin:totpfail-alert:${passwordEpoch()}:1h`, 1, 3600);
+        if (first.ok) {
+          await notifyOwner(req, "⚠️ Admin password was CORRECT but the 2FA code was wrong", [
+            "Someone entered the right admin password, but the 6-digit authenticator code was wrong, so they were NOT let in.",
+            "If this wasn't you mistyping a code, your admin password is known to someone else. Change ADMIN_PASSWORD in Vercel and redeploy.",
+          ]);
+        }
+      }
       // remaining hits 0 exactly once per window: the failure that trips the lock.
       if (fails.ok && fails.remaining === 0) {
         await audit("admin.locked", { failures: GLOBAL_FAIL_LIMIT });
@@ -119,11 +142,13 @@ export async function POST(req: Request) {
           "If this wasn't you, someone is trying to guess the password. Consider changing ADMIN_PASSWORD in Vercel and redeploying — that also lifts the lock immediately.",
         ]);
       }
-      return loginPage("Wrong password.", 401);
+      return loginPage(isTotpEnabled() ? "Wrong password or code." : "Wrong password.", 401);
     }
-    await audit("admin.login", {});
+    await audit("admin.login", { twoFactor: isTotpEnabled() });
     await notifyOwner(req, "New sign-in to the bookings admin", [
-      "Someone just signed in to the admin page with the correct password.",
+      isTotpEnabled()
+        ? "Someone just signed in to the admin page with the correct password and authenticator code."
+        : "Someone just signed in to the admin page with the correct password.",
       "If this wasn't you: change ADMIN_PASSWORD in Vercel and redeploy straight away — that signs every session out — then check the calendar and bookings.",
     ]);
     return new Response(null, {
@@ -297,6 +322,11 @@ async function adminPage(opts: {
   const calendar = renderCalendar({ self: SELF, cells, view, today, lastDay });
 
   const body = `
+    ${
+      isTotpEnabled()
+        ? ""
+        : `<p class="notice">⚠️ Two-factor sign-in is OFF — anyone with the password gets in. Set ADMIN_TOTP_SECRET (run <code>node scripts/admin-totp-setup.mjs</code>) and redeploy.</p>`
+    }
     <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
       <h1>Calendar &amp; bookings</h1>
       <form method="POST" action="${SELF}">
@@ -468,10 +498,34 @@ function loginPage(error?: string, status = 200): Response {
     ${error ? `<p class="notice">${escapeHtml(error)}</p>` : ""}
     <form method="POST" action="${SELF}">
       <input type="hidden" name="action" value="login" />
-      <input type="password" name="password" placeholder="Admin password" autofocus autocomplete="current-password" />
-      <button type="submit">Sign in</button>
+      <input type="password" name="password" placeholder="Admin password" autofocus autocomplete="current-password" required />
+      ${
+        isTotpEnabled()
+          ? `<br/><input type="text" name="code" placeholder="6-digit code" inputmode="numeric" pattern="[0-9 ]{6,7}" maxlength="7" autocomplete="one-time-code" required class="code" />`
+          : ""
+      }
+      <br/><button type="submit">Sign in</button>
     </form>`;
   return page("Sign in", body, status);
+}
+
+/**
+ * The second factor. True when 2FA is off (password-only mode), or when the
+ * code is valid AND its time-step had not been used before. Any store error
+ * while recording the step → false (fail closed: no replay check, no entry).
+ */
+async function checkSecondFactor(code: string): Promise<boolean> {
+  if (!isTotpEnabled()) return true;
+  const key = totpKey();
+  if (!key) return false;
+  const step = verifyTotp(key, code);
+  if (step === null) return false;
+  try {
+    return await claimOnce(`admin:totp:used:${passwordEpoch()}:${step}`, TOTP_REPLAY_TTL_SEC);
+  } catch (err) {
+    console.error("[admin] could not record TOTP step — refusing sign-in:", err);
+    return false;
+  }
 }
 
 const LOCKED_MSG =
@@ -518,8 +572,6 @@ async function notifyOwner(req: Request, subject: string, lines: string[]): Prom
   }
 }
 
-const NOT_CONFIGURED =
-  "Admin is not enabled. Set ADMIN_PASSWORD (and BOOKING_APPROVAL_SECRET) in the environment.";
 const STORE_OFF = "The booking store (KV) is not configured, so there are no direct bookings to manage.";
 
 function escapeHtml(input: string): string {
@@ -542,6 +594,7 @@ function page(title: string, body: string, status = 200): Response {
         table{border-collapse:collapse;margin:16px 0;width:100%}
         th,td{padding:8px 10px;border-bottom:1px solid #eee;text-align:left;vertical-align:middle}
         th{color:#888;font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.04em}
+        input.code{padding:10px 12px;border:1px solid #ccc;border-radius:8px;font-size:18px;letter-spacing:.2em;width:100%;max-width:280px;margin:0 0 8px;font-family:ui-monospace,monospace}
         input[type=password]{padding:10px 12px;border:1px solid #ccc;border-radius:8px;font-size:15px;width:100%;max-width:280px;margin:8px 0}
         button{background:#c65a3a;color:#fff;border:0;border-radius:9999px;padding:9px 18px;font-weight:600;font-size:14px;cursor:pointer}
         button.danger{background:#b23b2e;padding:6px 14px;font-size:13px}

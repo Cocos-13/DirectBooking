@@ -620,11 +620,24 @@ STAGE 9 — POST-LAUNCH OPS / MONITORING
 ------------------------------------------------------------------------
 STAGE 10 — OPTIONAL / RECOMMENDED NEXT (Phase 4 — not blockers)
 
-[ ] 10.A ADMIN 2FA (TOTP) — second factor on /api/admin/bookings, on top of
-         the password (see 4.6). Planned: owner scans a QR into an
-         authenticator app once; secret stored as ADMIN_TOTP_SECRET; login
-         needs password + 6-digit code; failed codes count toward the same
-         global lock. Not built yet.
+[~] 10.A ADMIN 2FA (TOTP) — BUILT 2026-12-04, waiting on OWNER to enable.
+         Code: lib/totp.ts (RFC 6238 on node crypto, no new deps; verified
+         against the RFC test vectors). Sign-in = password + 6-digit code;
+         a used code is rejected the second time (replay); the code is only
+         checked once the password is right (a typo doesn't burn it); wrong
+         codes count toward the 20/hour global lock; right password + wrong
+         code emails the owner (max 1/hour) — it means the password leaked.
+         Malformed secret → admin OFF (fail closed); store down → sign-in
+         refused (fail closed). Until enabled, admin shows a "2FA is OFF"
+         banner.
+         OWNER TO DO:
+           1. cd v2 && node scripts/admin-totp-setup.mjs   (on your own PC)
+           2. Authenticator app → "Enter a setup key" → paste the key.
+           3. Vercel → Settings → Environment Variables → ADMIN_TOTP_SECRET
+              = the key, Production, Sensitive → Save → Redeploy.
+           4. Save the key in the password manager (lost-phone backup).
+         Lost phone: add the saved key to the new phone, or generate a new
+         key and replace ADMIN_TOTP_SECRET + redeploy (signs everyone out).
 ------------------------------------------------------------------------
 [ ] 10.1 Guest EMAIL VERIFICATION before the owner approves (reduces fake/typo
          bookings and stolen-card risk).

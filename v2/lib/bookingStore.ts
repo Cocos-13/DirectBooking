@@ -516,6 +516,7 @@ export type AuditEvent =
   | "admin.login"
   | "admin.login_failed"
   | "admin.locked"
+  | "admin.totp_failed"
   | "admin.logout"
   | "pii.revealed";
 
@@ -552,6 +553,17 @@ export async function getRecentAudit(limit = 100): Promise<Record<string, unknow
 // signed-link payloads server-side so PII stays out of URLs/logs. No-op / null
 // when the store isn't configured (caller then falls back to embedding).
 // ---------------------------------------------------------------------------
+
+/**
+ * Atomically claims `key` (SET NX EX). True only for the first caller; false if
+ * it was already claimed. THROWS on store errors so callers can fail closed.
+ */
+export async function claimOnce(key: string, ttlSec: number): Promise<boolean> {
+  const c = getClient();
+  if (!c) throw new Error("store not configured");
+  const res = await c.set(key, "1", { nx: true, ex: ttlSec });
+  return res === "OK";
+}
 
 export async function kvPutJSON(key: string, value: unknown, ttlSec: number): Promise<boolean> {
   const c = getClient();

@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import { parseTotpSecret } from "./totp";
 
 // Minimal owner-only auth for the admin booking tools. A single shared password
 // (ADMIN_PASSWORD) is exchanged for a short-lived, HMAC-signed session cookie so
@@ -16,9 +17,34 @@ function signingSecret(): string | null {
   return process.env.BOOKING_APPROVAL_SECRET || null;
 }
 
-/** True only when a password AND a signing secret exist. */
+/**
+ * Optional second factor: ADMIN_TOTP_SECRET (base32, from
+ * scripts/admin-totp-setup.mjs). When set, sign-in needs password + 6-digit
+ * code. Set-but-malformed is treated as a config error that turns admin OFF
+ * (fail closed) — never as a silent fallback to password-only.
+ */
+export function isTotpEnabled(): boolean {
+  return Boolean(process.env.ADMIN_TOTP_SECRET);
+}
+
+export function totpKey(): Buffer | null {
+  return parseTotpSecret(process.env.ADMIN_TOTP_SECRET);
+}
+
+/** Why admin can't run, or null if it can. */
+export function adminConfigProblem(): string | null {
+  if (!process.env.ADMIN_PASSWORD || !signingSecret()) {
+    return "Admin is not enabled. Set ADMIN_PASSWORD (and BOOKING_APPROVAL_SECRET) in the environment.";
+  }
+  if (isTotpEnabled() && !totpKey()) {
+    return "ADMIN_TOTP_SECRET is set but is not a valid base32 secret of at least 128 bits. Regenerate it with scripts/admin-totp-setup.mjs.";
+  }
+  return null;
+}
+
+/** True only when a password AND a signing secret exist (and any 2FA secret is valid). */
 export function isAdminConfigured(): boolean {
-  return Boolean(process.env.ADMIN_PASSWORD && signingSecret());
+  return adminConfigProblem() === null;
 }
 
 /** Constant-time password check against ADMIN_PASSWORD. */
@@ -42,7 +68,14 @@ export function passwordEpoch(): string {
   const s = signingSecret();
   const pw = process.env.ADMIN_PASSWORD || "";
   if (!s || !pw) return "";
-  return crypto.createHmac("sha256", s).update(`admin-pw|${pw}`).digest("base64url").slice(0, 16);
+  // The 2FA secret is part of the epoch too: re-enrolling an authenticator
+  // (e.g. a lost phone) signs everyone out, like a password change does.
+  const totp = process.env.ADMIN_TOTP_SECRET || "";
+  return crypto
+    .createHmac("sha256", s)
+    .update(`admin-pw|${pw}|${totp}`)
+    .digest("base64url")
+    .slice(0, 16);
 }
 
 function sign(value: string): string {
