@@ -226,7 +226,9 @@ STAGE 4 — SITE + SECRETS
          finer timing.
          Refs: vercel.com/docs/plans/hobby · vercel.com/docs/limits/fair-use-guidelines
 
-[ ] 4.6  ADMIN PASSWORD + ACCOUNT 2FA  (added 2026-12-03)
+[~] 4.6  ADMIN PASSWORD + ACCOUNT 2FA  (added 2026-12-03)
+         a) DONE 2026-12-04 (password rotated, Sensitive). b) account 2FA:
+            owner to confirm each account.
          a) ADMIN_PASSWORD = a random 24+ char value from a password manager,
             used nowhere else. Set it as a Sensitive var, then REDEPLOY.
             Changing it signs every admin session out AND lifts the
@@ -243,8 +245,8 @@ STAGE 4 — SITE + SECRETS
          "Show"; Reopen requires retyping the order code's last 4 chars;
          Sign-out button.
          NEEDS OWNER_NOTIFICATION_EMAIL + RESEND_FROM_EMAIL + RESEND_API_KEY
-         for the alerts (already set for booking emails). Alert emails NOT
-         yet seen end-to-end — on first prod sign-in, confirm one arrives.
+         for the alerts (already set for booking emails). VERIFIED 2026-12-04:
+         the "New sign-in" alert arrived on the first prod sign-in.
 
 ------------------------------------------------------------------------
 STAGE 5 — PAYMENTS: VIVA DEMO (get the full flow working before real money)
@@ -620,7 +622,8 @@ STAGE 9 — POST-LAUNCH OPS / MONITORING
 ------------------------------------------------------------------------
 STAGE 10 — OPTIONAL / RECOMMENDED NEXT (Phase 4 — not blockers)
 
-[~] 10.A ADMIN 2FA (TOTP) — BUILT 2026-12-04, waiting on OWNER to enable.
+[x] 10.A ADMIN 2FA (TOTP) — BUILT + ENABLED 2026-12-04 (ADMIN_TOTP_SECRET set in
+         prod, owner signed in with password + code, alert email received).
          Code: lib/totp.ts (RFC 6238 on node crypto, no new deps; verified
          against the RFC test vectors). Sign-in = password + 6-digit code;
          a used code is rejected the second time (replay); the code is only
